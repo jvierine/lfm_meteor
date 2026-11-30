@@ -111,19 +111,35 @@ def base_weight(c):
 
 
 def rates(c, select, factor):
-    """Median-imputed rate and two-largest omission at every exponent."""
+    """Median-imputed rate, two-largest omission and source partition at every exponent.
+
+    The partition uses each event's mean cometary fraction over the five
+    criteria. Missing masses keep the median contribution and their own
+    classification; events without orbits are kept separately as unclassified.
+    """
     out = {}
     w0 = base_weight(c)*factor
+    member = np.full(len(c['ids']), np.nan)
+    member[c['orbit_index']] = c['orbit_fraction'].mean(axis=1)
     for kind, table in c['masses'].items():
         have = np.array([e in table for e in c['ids']]) & select
+        absent = select & ~have
         mass = np.array([table[e] for e in c['ids'][have]])
         contribution = mass[None]*w0[have][None]*(72/c['speed'][have][None])**P[:, None]
-        missing = int(select.sum() - have.sum())
+        missing = int(absent.sum())
         measured = contribution.sum(axis=1)
-        out[kind] = dict(measured=measured, median_adjusted=measured+missing*np.median(contribution, axis=1),
+        median = np.median(contribution, axis=1)
+        full = np.concatenate([contribution, np.repeat(median[:, None], missing, axis=1)], axis=1)
+        votes = np.r_[member[have], member[absent]]
+        known = np.isfinite(votes)
+        partition = np.stack([full[:, known]@votes[known], full[:, known]@(1-votes[known]),
+                              full[:, ~known].sum(axis=1)], axis=1)
+        np.testing.assert_allclose(partition.sum(axis=1), measured+missing*median)
+        out[kind] = dict(measured=measured, median_adjusted=measured+missing*median,
                          omit_top_two=np.sort(contribution, axis=1)[:, :-2].sum(axis=1),
                          measured_events=int(have.sum()), missing_events=missing,
-                         largest_fraction=contribution.max(axis=1)/measured)
+                         largest_fraction=contribution.max(axis=1)/measured,
+                         cometary_asteroidal_unclassified=partition)
     return out
 
 
@@ -165,6 +181,7 @@ def main():
         h['p'] = P
         totals = {k: np.zeros(len(P)) for k in ('dynamic', 'rcs')}
         omit = {k: np.zeros(len(P)) for k in ('dynamic', 'rcs')}
+        sources = {k: np.zeros((len(P), 3)) for k in ('dynamic', 'rcs')}
         equal = []; weighted_num = 0; weighted_den = 0
         for key, c in zip(keys, campaigns):
             g = h.create_group(key); g.attrs.update(name=c['name'], live_hours=c['live'],
@@ -180,6 +197,7 @@ def main():
                         sub[name] = value
             for kind in totals:
                 totals[kind] += band[kind]['median_adjusted']; omit[kind] += band[kind]['omit_top_two']
+                sources[kind] += band[kind]['cometary_asteroidal_unclassified']
             print(c['name'], counts, 'F_band %.3f' % factor)
             for kind in ('dynamic', 'rcs'):
                 print('  whole', kind, whole[kind]['median_adjusted'][[0, -1]].round(3),
@@ -195,6 +213,14 @@ def main():
         for kind in totals:
             h[f'total/{kind}/median_adjusted'] = totals[kind]; h[f'total/{kind}/omit_top_two'] = omit[kind]
             print('TOTAL', kind, totals[kind][[0, -1]].round(3), 'omit top two', omit[kind][[0, -1]].round(3))
+            h[f'total/{kind}/cometary_asteroidal_unclassified'] = sources[kind]
+            classified = sources[kind][:, 0]/sources[kind][:, :2].sum(axis=1)
+            h[f'total/{kind}/classified_cometary_fraction'] = classified
+            print('  cometary fraction of classified', classified[[0, -1]].round(3),
+                  'unclassified fraction', (sources[kind][:, 2]/totals[kind])[[0, -1]].round(3))
+            for key, c in zip(keys, campaigns):
+                s = h[f'{key}/band/{kind}/cometary_asteroidal_unclassified'][:]
+                print('   ', key, 'cometary fraction', (s[:, 0]/s[:, :2].sum(axis=1))[[0, -1]].round(3))
         equal = np.concatenate(equal)
         uncorrected = np.r_[equal.mean(axis=0), equal.mean()]
         corrected = weighted_num/weighted_den[:, None]
