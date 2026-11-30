@@ -75,11 +75,17 @@ def april(root):
                 orbit_fraction=frac)
 
 
-def november(folder, influx_name, group, revised=None, band=None, name=None):
+def november(folder, influx_name, group, revised=None, band=None, name=None, pooled_rcs=None):
     with h5py.File(folder/influx_name) as h:
         ids = strings(h['event_id']); speed = h['speed_km_s'][:]; hours = h['family_effective_hours'][:]
         attrs = dict(h.attrs)
         masses = {k: dict(zip(strings(h[k+'/event_id']), h[k+'/mass_kg'][:])) for k in ('dynamic', 'rcs')}
+    if pooled_rcs is not None:
+        # Pooled calibration: 250 K receiver plus modelled sky temperature, fitted beam.
+        with h5py.File(pooled_rcs) as h:
+            g = h[group]; assert (strings(g['event_id']) == ids).all()
+            value = g['rcs_mass_kg'][:]
+        masses['rcs'] = {e: m for e, m in zip(ids, value) if np.isfinite(m) and m > 0}
     if revised is not None:
         with h5py.File(folder/revised) as h:
             assert list(strings(h['event_id'])) == list(masses['dynamic'])
@@ -161,12 +167,15 @@ def main():
     parser.add_argument('--inputs', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--table', type=Path)
+    parser.add_argument('--pooled-november-rcs', type=Path,
+                        help='per-event pooled November RCS masses replacing the 120 K reductions')
     a = parser.parse_args()
+    pooled = a.pooled_november_rcs
     campaigns = [april(a.april_results),
                  november(a.inputs/'nov17', 'november_mass_influx.h5', 'november17',
-                          'november_mass_influx_top_two_mainlobe.h5', (95., 103.), '17 November 2026'),
+                          'november_mass_influx_top_two_mainlobe.h5', (95., 103.), '17 November 2026', pooled),
                  november(a.inputs/'nov21', 'nov21_mass_influx.h5', 'november21',
-                          None, (103., 120.), '21 November 2026')]
+                          None, (103., 120.), '21 November 2026', pooled)]
     keys = ('april22', 'november17', 'november21')
     with h5py.File(a.output, 'w') as h:
         h.attrs.update(
@@ -177,6 +186,7 @@ def main():
             caveat='bands come from different nights and calibrations; no homogenized refit',
             classification='Jopek-Williams event-mean cometary fractions over saved bound orbital samples',
             corrected_classification='events weighted by daily-rate weight per event: area, exposure, band factor, (72/v)^p; only events inside their campaign band',
+            november_rcs=str(pooled) if pooled else 'original 120 K campaign reductions',
             generator_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest())
         h['p'] = P
         totals = {k: np.zeros(len(P)) for k in ('dynamic', 'rcs')}
